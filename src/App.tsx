@@ -14,6 +14,8 @@ type WorkbookVersion = {
   fileName: string
   savedAt: string
   sheets: TableData[]
+  blobName?: string
+  blobUrl?: string
 }
 
 const STORAGE_KEY = 'excel-demo-workbook-versions'
@@ -35,6 +37,21 @@ const formatCell = (value: ExcelJS.CellValue | undefined): string => {
   return String(value)
 }
 
+const buildWorkbookFromSheets = (sheets: TableData[]) => {
+  const workbook = new ExcelJS.Workbook()
+  sheets.forEach((sheet, index) => {
+    const name = sheet.sheetName?.trim() || `Sheet${index + 1}`
+    const worksheet = workbook.addWorksheet(name)
+    if (sheet.headers.length > 0) {
+      worksheet.addRow(sheet.headers)
+    }
+    sheet.rows.forEach((row) => {
+      worksheet.addRow(row)
+    })
+  })
+  return workbook
+}
+
 function App() {
   const [sheets, setSheets] = useState<TableData[]>([])
   const [activeSheetIndex, setActiveSheetIndex] = useState(0)
@@ -44,6 +61,7 @@ function App() {
   const [versions, setVersions] = useState<WorkbookVersion[]>([])
   const [selectedVersionId, setSelectedVersionId] = useState('')
   const [versionName, setVersionName] = useState('')
+  const [currentBlob, setCurrentBlob] = useState<{ blobName: string; url: string } | null>(null)
 
   useEffect(() => {
     try {
@@ -69,6 +87,7 @@ function App() {
     setFileName('')
     setError(null)
     setSelectedVersionId('')
+    setCurrentBlob(null)
   }
 
   const handleFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -80,6 +99,22 @@ function App() {
     setError(null)
 
     try {
+      // First upload original file to backend so it can be stored in Azure Blob
+      const formData = new FormData()
+      formData.append('file', file)
+
+      const uploadResponse = await fetch('/api/upload', {
+        method: 'POST',
+        body: formData,
+      })
+
+      if (!uploadResponse.ok) {
+        throw new Error('Failed to upload file to storage.')
+      }
+
+      const uploadResult: { blobName: string; url: string } = await uploadResponse.json()
+      setCurrentBlob({ blobName: uploadResult.blobName, url: uploadResult.url })
+
       const arrayBuffer = await file.arrayBuffer()
       const workbook = new ExcelJS.Workbook()
       await workbook.xlsx.load(arrayBuffer)
@@ -118,6 +153,7 @@ function App() {
       setFileName(file.name)
       setSelectedVersionId('')
       setVersionName('')
+      // Keep currentBlob so versions can reference the stored file
     } catch (err) {
       reset()
       setError(err instanceof Error ? err.message : 'Unable to read this workbook.')
@@ -149,15 +185,55 @@ function App() {
     return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   }
 
-  const handleSaveVersion = () => {
+  const handleSaveVersion = async () => {
     if (!activeSheet || sheets.length === 0) return
     const name = versionName.trim() || `Version ${versions.length + 1}`
+
+    // Build a fresh Excel workbook from the current sheet data
+    const workbook = buildWorkbookFromSheets(cloneSheets())
+    const buffer = await workbook.xlsx.writeBuffer()
+
+    const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const safeName = name.replace(/[^a-zA-Z0-9_.-]/g, '_') || 'version'
+    const versionFileName = `${timestamp}-${safeName}.xlsx`
+
+    const formData = new FormData()
+    formData.append(
+      'file',
+      new Blob([buffer], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      versionFileName,
+    )
+
+    let versionBlobName: string | undefined
+    let versionBlobUrl: string | undefined
+
+    try {
+      const response = await fetch('/api/upload', {
+        method: 'POST',
+        body: formData,
+      })
+      if (!response.ok) {
+        throw new Error('Failed to upload version file.')
+      }
+      const uploaded: { blobName: string; url: string } = await response.json()
+      versionBlobName = uploaded.blobName
+      versionBlobUrl = uploaded.url
+    } catch (err) {
+      // If upload fails, we still keep the local JSON version, but without blob info
+      // eslint-disable-next-line no-console
+      console.error('Failed to upload version workbook', err)
+    }
+
     const snapshot: WorkbookVersion = {
       id: getId(),
       name,
       fileName: fileName || 'Uploaded workbook',
       savedAt: new Date().toISOString(),
       sheets: cloneSheets(),
+      blobName: versionBlobName ?? currentBlob?.blobName,
+      blobUrl: versionBlobUrl ?? currentBlob?.url,
     }
     const next = [snapshot, ...versions]
     persistVersions(next)
